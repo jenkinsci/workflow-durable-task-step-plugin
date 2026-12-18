@@ -365,10 +365,6 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                     LOGGER.log(Level.FINE, "Jenkins is not running, no such node {0}, or it is offline", node);
                     return null;
                 }
-                if (removedNodeDiscovered != 0) {
-                    removedNodeDiscovered = 0;
-                    listener().getLogger().println(node + " is back online");
-                }
                 if (watching) {
                     try {
                         controller.watch(ws, new HandlerImpl(this, ws, listener()), listener());
@@ -596,6 +592,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             try (Timeout timeout = Timeout.limit(REMOTE_TIMEOUT, TimeUnit.SECONDS)) {
                 if (watching) {
                     Integer exitCode = controller.exitStatus(workspace, launcher(), listener);
+                    markOnline();
                     if (exitCode == null) {
                         LOGGER.log(Level.FINE, "still running in {0} on {1}", new Object[] {remote, node});
                     } else if (recurrencePeriod == 0) {
@@ -616,6 +613,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                             recurrencePeriod = Math.min((long) (recurrencePeriod * RECURRENCE_PERIOD_BACKOFF), MAX_RECURRENCE_PERIOD);
                         }
                         Integer exitCode = controller.exitStatus(workspace, launcher(), listener);
+                        markOnline();
                         if (exitCode == null) {
                             LOGGER.log(Level.FINE, "still running in {0} on {1}", new Object[] {remote, node});
                         } else {
@@ -629,14 +627,21 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                 }
             } catch (Exception x) {
                 LOGGER.log(Level.FINE, "could not check " + workspace, x);
-                ws = null;
                 try {
-                    offline(x);
+                    getWorkspaceProblem(x);
                 } catch (FlowInterruptedException x2) {
+                    recurrencePeriod = 0;
                     if (causeOfStoppage == null) {
                         getContext().onFailure(x2);
                     }
                 }
+            }
+        }
+
+        private void markOnline() {
+            if (removedNodeDiscovered != 0) {
+                removedNodeDiscovered = 0;
+                listener().getLogger().println(node + " is back online");
             }
         }
 
@@ -663,6 +668,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                 return;
             }
             LOGGER.log(Level.FINE, "asynchronous exit notification with code {0} in {1} on {2}", new Object[] {exitCode, remote, node});
+            markOnline();
             if (returnStdout && output == null) {
                 getContext().onFailure(new IllegalStateException("expected output but got none"));
                 return;
