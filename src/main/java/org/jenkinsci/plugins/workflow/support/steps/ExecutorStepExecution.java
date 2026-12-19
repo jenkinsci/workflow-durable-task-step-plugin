@@ -1140,7 +1140,9 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
                         ExecutorStepDynamicContext state = new ExecutorStepDynamicContext(PlaceholderTask.this, lease, exec, FilePathDynamicContext.depthOf(flowNode));
                         withExecution(execution -> {
                             execution.state = state;
-                            execution.body = context.newBodyInvoker()
+                            // Not the context of this task, which is a copy if the task was loaded from the queue after a restart.
+                            // Outcomes are tracked per instance, so the block could then complete twice, with different errors.
+                            execution.body = execution.getContext().newBodyInvoker()
                                 .withContexts(env, state)
                                 .withCallback(new Callback(cookie, execution))
                                 .start();
