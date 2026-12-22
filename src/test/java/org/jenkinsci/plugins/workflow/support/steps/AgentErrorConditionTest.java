@@ -354,6 +354,45 @@ class AgentErrorConditionTest {
         }
     }
 
+    @Test
+    void retryAfterRestartWhileQueuedAndAgentRemoved() throws Throwable {
+        sessions.then(r -> {
+            WorkflowJob p = r.createProject(WorkflowJob.class, "p");
+            p.setDefinition(new CpsFlowDefinition(
+                """
+                    retry(count: 2, conditions: [custom()]) {
+                      node('dumb') {
+                        semaphore 'wait'
+                        isUnix()
+                      }
+                    }""", true));
+            WorkflowRun b = p.scheduleBuild2(0).waitForStart();
+            r.waitForMessage("Still waiting to schedule task", b);
+        });
+        sessions.then(r -> {
+            // The node block was still in the queue, so is run by a task loaded from there.
+            WorkflowRun b = r.jenkins.getItemByFullName("p", WorkflowJob.class).getBuildByNumber(1);
+            Slave s = inboundAgents.createAgent(r, "dumbo1");
+            s.setLabelString("dumb");
+            r.jenkins.updateNode(s);
+            SemaphoreStep.waitForStart("wait/1", b);
+            // so that the agent cannot reconnect while Jenkins starts again
+            inboundAgents.stop("dumbo1");
+        });
+        sessions.then(r -> {
+            r.jenkins.removeNode(r.jenkins.getNode("dumbo1"));
+            WorkflowRun b = r.jenkins.getItemByFullName("p", WorkflowJob.class).getBuildByNumber(1);
+            r.waitForMessage("Timeout waiting for agent to come back", b);
+            Slave s = inboundAgents.createAgent(r, "dumbo2");
+            s.setLabelString("dumb");
+            r.jenkins.updateNode(s);
+            SemaphoreStep.success("wait/2", null);
+            r.assertBuildStatusSuccess(r.waitForCompletion(b));
+            r.assertLogContains(RetryThis.MESSAGE, b);
+            r.assertLogContains("Running on dumbo2 in ", b);
+        });
+    }
+
     public static final class RetryThis extends ErrorCondition {
         private static final String MESSAGE = "Satisfactory retry condition";
         @DataBoundConstructor public RetryThis() {}
