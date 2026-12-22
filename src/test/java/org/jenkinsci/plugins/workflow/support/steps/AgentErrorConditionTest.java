@@ -376,9 +376,10 @@ class AgentErrorConditionTest {
             s.setLabelString("dumb");
             r.jenkins.updateNode(s);
             SemaphoreStep.waitForStart("wait/1", b);
+            // so that the agent cannot reconnect while Jenkins starts again
+            inboundAgents.stop("dumbo1");
         });
         sessions.then(r -> {
-            inboundAgents.stop("dumbo1");
             r.jenkins.removeNode(r.jenkins.getNode("dumbo1"));
             WorkflowRun b = r.jenkins.getItemByFullName("p", WorkflowJob.class).getBuildByNumber(1);
             r.waitForMessage("Timeout waiting for agent to come back", b);
