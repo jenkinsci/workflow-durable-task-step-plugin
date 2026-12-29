@@ -30,6 +30,7 @@ import hudson.model.Slave;
 import hudson.model.TaskListener;
 import hudson.model.TopLevelItem;
 import hudson.model.User;
+import hudson.model.listeners.RunListener;
 import hudson.model.queue.CauseOfBlockage;
 import hudson.model.queue.QueueListener;
 import hudson.model.queue.QueueTaskDispatcher;
@@ -238,6 +239,7 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
                 return;
             }
             state.resume(getContext());
+            RunningTasks.run(getContext(), t -> t.state = state);
         } catch (Exception x) { // JENKINS-40161
             try {
                 // Use stop to make sure we clean up the queue and executors.
@@ -470,6 +472,39 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
          * Also used for {@link PlaceholderTask#getCauseOfBlockage}.
          */
         boolean stopping;
+        /** null until the workspace is leased */
+        @Nullable ExecutorStepDynamicContext state;
+    }
+
+    /** A killed build never completes its {@code node} and {@code ws} blocks, so clean up after them. */
+    @Extension public static final class CompletedRunListener extends RunListener<Run<?, ?>> {
+        @Override public void onCompleted(Run<?, ?> run, TaskListener listener) {
+            String runId = run.getExternalizableId();
+            Map<StepContext, RunningTask> left = RunningTasks.leasedBy(runId);
+            if (!left.isEmpty()) { // a ws block is always inside a node block
+                Computer.threadPoolForRemoting.submit(() -> releaseLeftovers(runId, left));
+            }
+        }
+
+        private static void releaseLeftovers(String runId, Map<StepContext, RunningTask> left) {
+            // Processes may still be writing to the workspaces, so stop them before releasing anything
+            left.forEach((context, task) -> {
+                String cookie = task.state.task.cookie;
+                if (task.launcher != null) {
+                    try {
+                        task.launcher.kill(Collections.singletonMap(COOKIE_VAR, cookie));
+                    } catch (Exception x) {
+                        LOGGER.log(Level.WARNING, "failed to shut down " + cookie + " from " + context, x);
+                    }
+                }
+            });
+            WorkspaceStepExecution.releaseLeftBy(runId);
+            left.forEach((context, task) -> {
+                task.state.releaseLease();
+                PlaceholderTask.finish(context, null);
+                RunningTasks.remove(context);
+            });
+        }
     }
 
     private static final String COOKIE_VAR = "JENKINS_NODE_COOKIE";
@@ -1038,10 +1073,7 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
                 var state = execution.state;
                 try {
                     if (state != null) {
-                        WorkspaceList.Lease _lease = ExtensionList.lookupSingleton(ExecutorStepDynamicContext.WorkspaceListLeaseTranslator.class).get(state);
-                        if (_lease != null) {
-                            _lease.release();
-                        }
+                        state.releaseLease();
                     }
                 } finally {
                     finish(execution.getContext(), cookie);
@@ -1138,6 +1170,7 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
                         flowNode.addAction(new WorkspaceActionImpl(workspace, flowNode));
                         listener.getLogger().println("Running on " + ModelHyperlinkNote.encodeTo(node) + " in " + workspace);
                         ExecutorStepDynamicContext state = new ExecutorStepDynamicContext(PlaceholderTask.this, lease, exec, FilePathDynamicContext.depthOf(flowNode));
+                        RunningTasks.run(context, t -> t.state = state);
                         withExecution(execution -> {
                             execution.state = state;
                             execution.body = context.newBodyInvoker()
@@ -1352,6 +1385,19 @@ public class ExecutorStepExecution extends AbstractStepExecutionImpl {
             } else {
                 LOGGER.fine(() -> "no RunningTask associated with " + context);
             }
+        }
+
+        static Map<StepContext, RunningTask> leasedBy(String runId) {
+            RunningTasks holder = ExtensionList.lookupSingleton(RunningTasks.class);
+            Map<StepContext, RunningTask> leased = new HashMap<>();
+            synchronized (holder) {
+                holder.runningTasks.forEach((context, task) -> {
+                    if (task.state != null && runId.equals(task.state.task.runId)) {
+                        leased.put(context, task);
+                    }
+                });
+            }
+            return leased;
         }
 
         static void remove(StepContext context) {

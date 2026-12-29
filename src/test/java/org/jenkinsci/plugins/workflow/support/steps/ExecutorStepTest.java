@@ -24,6 +24,7 @@
 
 package org.jenkinsci.plugins.workflow.support.steps;
 
+import java.time.Duration;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
@@ -1295,4 +1296,67 @@ class ExecutorStepTest {
         }
         return result;
     }
+
+    @Test
+    void forcedKillReleasesNode() throws Throwable {
+        sessions.then(r -> {
+            DumbSlave agent = r.createSlave("agent", null, null);
+            WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "p");
+            p.setDefinition(new CpsFlowDefinition("node('agent') {semaphore 'kill'}", true));
+            WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
+            SemaphoreStep.waitForStart("kill/1", b1);
+            assertKillReleasesNode(r, p, b1, agent);
+        });
+    }
+
+    @Test
+    void forcedKillReleasesNodeAfterRestart() throws Throwable {
+        sessions.then(r -> {
+            inboundAgents.createAgent(r, "agent");
+            WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "p");
+            p.setDefinition(new CpsFlowDefinition("node('agent') {semaphore 'kill'}", true));
+            SemaphoreStep.waitForStart("kill/1", p.scheduleBuild2(0).waitForStart());
+        });
+        sessions.then(r -> {
+            WorkflowJob p = r.jenkins.getItemByFullName("p", WorkflowJob.class);
+            WorkflowRun b1 = p.getBuildByNumber(1);
+            Slave agent = (Slave) r.jenkins.getNode("agent");
+            r.waitOnline(agent);
+            await().atMost(Duration.ofMinutes(1)).until(() -> agent.toComputer().countBusy() == 1);
+            r.waitForMessage("Ready to run", b1);
+            assertKillReleasesNode(r, p, b1, agent);
+        });
+    }
+
+    @Test
+    void forcedKillStopsProcesses() throws Throwable {
+        assumeFalse(Functions.isWindows());
+        sessions.then(r -> {
+            DumbSlave agent = r.createSlave("agent", null, null);
+            r.waitOnline(agent);
+            WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "p");
+            p.setDefinition(new CpsFlowDefinition("node('agent') {sh 'echo $$ > pid.tmp && mv pid.tmp pid && exec sleep 999'}", true));
+            WorkflowRun b = p.scheduleBuild2(0).waitForStart();
+            FilePath pid = agent.getWorkspaceFor(p).child("pid");
+            await().atMost(Duration.ofMinutes(1)).until(pid::exists);
+            ProcessHandle sleep = ProcessHandle.of(Long.parseLong(pid.readToString().trim())).orElseThrow();
+
+            b.doKill();
+            r.waitForCompletion(b);
+            await().atMost(Duration.ofSeconds(30)).until(() -> !sleep.isAlive() && agent.toComputer().countBusy() == 0);
+        });
+    }
+
+    private static void assertKillReleasesNode(JenkinsRule r, WorkflowJob p, WorkflowRun b1, Slave agent) throws Exception {
+        b1.doKill();
+        r.waitForCompletion(b1);
+        await().atMost(Duration.ofSeconds(30)).until(() -> agent.toComputer().countBusy() == 0);
+
+        WorkflowRun b2 = p.scheduleBuild2(0).waitForStart();
+        SemaphoreStep.waitForStart("kill/2", b2);
+        SemaphoreStep.success("kill/2", null);
+        r.assertBuildStatusSuccess(r.waitForCompletion(b2));
+        r.assertLogNotContains("p@2", b2);
+    }
+
 }

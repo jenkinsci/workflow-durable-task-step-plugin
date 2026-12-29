@@ -27,10 +27,12 @@ package org.jenkinsci.plugins.workflow.support.steps;
 import hudson.slaves.DumbSlave;
 import hudson.slaves.WorkspaceList;
 import java.io.File;
+import java.time.Duration;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.jenkinsci.plugins.workflow.test.steps.SemaphoreStep;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
@@ -83,6 +85,23 @@ class WorkspaceStepTest {
         r.assertLogContains(location, b2);
         r.assertLogNotContains("custom-location@", b2);
         r.assertLogContains(location + "@2", b3);
+    }
+
+    @Test
+    void forcedKillReleasesWorkspace() throws Exception {
+        WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition("node {ws('custom-location') {semaphore 'kill'}}", true));
+        WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
+        SemaphoreStep.waitForStart("kill/1", b1);
+        b1.doKill();
+        r.waitForCompletion(b1);
+        await().atMost(Duration.ofSeconds(30)).until(() -> r.jenkins.toComputer().countBusy() == 0);
+
+        WorkflowRun b2 = p.scheduleBuild2(0).waitForStart();
+        SemaphoreStep.waitForStart("kill/2", b2);
+        SemaphoreStep.success("kill/2", null);
+        r.assertBuildStatusSuccess(r.waitForCompletion(b2));
+        r.assertLogNotContains("custom-location@", b2);
     }
 
     @Test

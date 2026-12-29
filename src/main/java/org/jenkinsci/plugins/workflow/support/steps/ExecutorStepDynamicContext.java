@@ -90,6 +90,13 @@ public final class ExecutorStepDynamicContext implements Serializable {
         this.depth = depth;
     }
 
+    synchronized void releaseLease() {
+        if (lease != null) {
+            lease.release();
+            lease = null;
+        }
+    }
+
     void resume(StepContext context) throws Exception {
         if (executor != null) {
             throw new IllegalStateException("Already resumed");
