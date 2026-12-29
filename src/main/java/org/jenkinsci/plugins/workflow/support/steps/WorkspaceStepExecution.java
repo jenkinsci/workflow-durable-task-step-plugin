@@ -13,6 +13,7 @@ import hudson.model.TopLevelItem;
 import hudson.slaves.WorkspaceList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 import org.jenkinsci.plugins.workflow.FilePathUtils;
 import org.jenkinsci.plugins.workflow.graph.FlowNode;
@@ -25,6 +26,9 @@ import org.jenkinsci.plugins.workflow.support.actions.WorkspaceActionImpl;
 public class WorkspaceStepExecution extends AbstractStepExecutionImpl {
 
     private static final Logger LOGGER = Logger.getLogger(WorkspaceStepExecution.class.getName());
+
+    /** Leases held by {@code ws} blocks, with the ID of the build. Not needed across restarts, which drop all leases. */
+    private static final Map<Callback, String> LEASED = new ConcurrentHashMap<>();
 
     @SuppressFBWarnings(value="SE_TRANSIENT_FIELD_NOT_RESTORED", justification="only used from #start")
     private transient final String dir;
@@ -70,11 +74,13 @@ public class WorkspaceStepExecution extends AbstractStepExecutionImpl {
         if (tempDir != null) {
             env.put("WORKSPACE_TMP", tempDir.getRemote());
         }
+        Callback callback = new Callback(lease);
+        LEASED.put(callback, getContext().get(Run.class).getExternalizableId());
         getContext().newBodyInvoker()
                 .withContexts(
                     EnvironmentExpander.merge(getContext().get(EnvironmentExpander.class), EnvironmentExpander.constant(env)),
                     FilePathDynamicContext.createContextualObject(workspace, flowNode))
-                .withCallback(new Callback(lease))
+                .withCallback(callback)
                 .start();
         return false;
     }
@@ -89,6 +95,14 @@ public class WorkspaceStepExecution extends AbstractStepExecutionImpl {
         @Override public void expand(EnvVars env) throws IOException, InterruptedException {
             env.override("WORKSPACE", path);
         }
+    }
+
+    static void releaseLeftBy(String runId) {
+        LEASED.forEach((callback, id) -> {
+            if (id.equals(runId)) {
+                callback.release();
+            }
+        });
     }
 
     private static final class Callback extends BodyExecutionCallback.TailCall {
@@ -125,7 +139,15 @@ public class WorkspaceStepExecution extends AbstractStepExecutionImpl {
                     return;
                 }
             }
-            lease.release();
+            release();
+        }
+
+        synchronized void release() {
+            LEASED.remove(this);
+            if (lease != null) {
+                lease.release();
+                lease = null;
+            }
         }
 
         private static final long serialVersionUID = 525857611466436091L;
